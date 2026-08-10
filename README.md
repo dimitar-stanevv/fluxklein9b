@@ -1,7 +1,8 @@
 # fluxklein9b
 
-ComfyUI + **FLUX.2 [klein] 9B** on RunPod — text-to-image and mask-driven
-inpainting — configured entirely through environment variables, with all
+ComfyUI + **FLUX.2 [klein] 9B** on RunPod — text-to-image, mask-driven
+inpainting and multi-reference editing — configured entirely through
+environment variables, with all
 weights living on a network volume so restarts don't re-download 35 GB.
 
 ```
@@ -12,7 +13,7 @@ scripts/provision.py              idempotent downloader (models + LoRAs)
 workflows/flux2_klein_t2i.json        text to image, with a LoRA stack
 workflows/flux2_klein_inpaint.json    LanPaint inpainting
 workflows/flux2_klein_multi_edit.json  multi-reference instruction editing
-tools/gen_workflows.py            regenerates + validates those two graphs
+tools/gen_workflows.py            regenerates + validates all three graphs
 .env.example                      every env var, documented
 Makefile                          make check / build / run / workflows
 ```
@@ -128,7 +129,7 @@ Put `HF_TOKEN` in as a **Secret** (the key icon), not a plain env var.
 
 Deploy a pod with the network volume attached. First boot downloads ~35 GB;
 the log shows live speed and ETA. Open the pod's `8188` HTTP port → ComfyUI.
-Both workflows are seeded into `/workspace/user/default/workflows`.
+All three workflows are seeded into `/workspace/user/default/workflows`.
 
 Stop the pod when idle. Restarting skips every download.
 
@@ -202,7 +203,7 @@ inpainting graph instead. This one regenerates the whole frame.
 python3 tools/gen_workflows.py
 ```
 
-Both graphs are generated, not hand-written. The generator refuses to write a
+All three graphs are generated, not hand-written. The generator refuses to write a
 file whose links don't reconcile from both ends — every input's link id must
 exist and point back at the right node and slot, and every id in an output's
 link list must originate there.
