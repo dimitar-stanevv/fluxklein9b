@@ -1,0 +1,30 @@
+# model weights never belong in git
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.sft
+*.gguf
+*.onnx
+
+# interrupted downloads
+*.part
+
+# secrets — .env.example is the tracked one
+.env
+.env.local
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# runtime junk
+models/
+output/
+input/
+.volume/
+.provision-manifest.json
+.DS_Store
