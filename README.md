@@ -11,6 +11,7 @@ scripts/entrypoint.sh             wires ComfyUI to the volume, then launches
 scripts/provision.py              idempotent downloader (models + LoRAs)
 workflows/flux2_klein_t2i.json        text to image, with a LoRA stack
 workflows/flux2_klein_inpaint.json    LanPaint inpainting
+workflows/flux2_klein_multi_edit.json  multi-reference instruction editing
 tools/gen_workflows.py            regenerates + validates those two graphs
 .env.example                      every env var, documented
 Makefile                          make check / build / run / workflows
@@ -169,6 +170,31 @@ aspect ratio, so the two always agree without extra nodes.
 `LanPaint_PromptMode` to `Prompt First`. If it changes things outside the
 mask, check your mask actually covers what you painted — `MaskEditor` writes
 into the alpha channel, and re-loading the image resets it.
+
+### `flux2_klein_multi_edit.json`
+
+Instruction editing with up to three reference images — *"replace the car in
+image 1 with the car from image 2"*.
+
+There is no separate "edit model": FLUX.2 conditions on images by attaching
+them as reference latents, so editing is a wiring pattern on the same
+weights. Each reference gets its own `LoadImage` → `ImageScaleToTotalPixels`
+→ `VAEEncode` → `ReferenceLatent`, chained conditioning-to-conditioning. The
+latent being denoised is **empty**; the references carry the content and the
+prompt says what to do with them.
+
+References 2 and 3 ship **bypassed**, so the graph runs with a single image
+out of the box. Ctrl+B on a branch to bring it in — a bypassed
+`ReferenceLatent` passes its conditioning straight through, so the chain
+stays valid with any subset enabled.
+
+Refer to the images by number in the prompt, in the order the branches are
+chained. Set **Output size** (`EmptyFlux2LatentImage`) to match your source's
+aspect ratio — the result is generated at that size, not inherited from the
+reference images.
+
+For masked, localised edits where nothing outside the mask may move, use the
+inpainting graph instead. This one regenerates the whole frame.
 
 ### Regenerating
 

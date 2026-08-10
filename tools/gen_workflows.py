@@ -418,6 +418,121 @@ def build_inpaint():
     return g
 
 
+# --------------------------------------------------------------------------
+# multi-reference editing
+# --------------------------------------------------------------------------
+
+MULTI_EDIT_PROMPT = (
+    "Replace the car in image 1 with the car from image 2, matching the "
+    "lighting, perspective and reflections of the original scene"
+)
+
+# Reference branches 2 and 3 ship bypassed so the graph runs with one image.
+# Bypass (mode 4) on a ReferenceLatent passes its conditioning straight
+# through, so the chain stays intact with any subset enabled.
+BYPASS = 4
+
+
+def build_multi_edit():
+    """Instruction editing with up to three reference images.
+
+    Same weights as text-to-image — FLUX.2 conditions on images by attaching
+    them as reference latents, so 'edit' is a wiring pattern, not a separate
+    checkpoint. The latent being denoised is empty; the references carry the
+    content, and the prompt says what to do with them.
+    """
+    g = Graph()
+    unet, clip, vae = loaders(g)
+    lora = power_lora(g, unet, clip, pos=(430, 40))
+
+    text = g.add("CLIPTextEncode", (880, 40), (420, 180),
+                 widgets=[MULTI_EDIT_PROMPT],
+                 inputs=[("clip", "CLIP")],
+                 outputs=[("CONDITIONING", "CONDITIONING")],
+                 title="Editing instruction — refer to 'image 1', 'image 2'...")
+
+    # One branch per reference image, chained conditioning -> conditioning.
+    upstream, slot = text, 0
+    first_scaled = None
+    for i in range(3):
+        y = 320 + i * 250
+        mode = 0 if i == 0 else BYPASS
+        suffix = "" if i == 0 else "  (bypassed — Ctrl+B to enable)"
+        load = g.add("LoadImage", (40, y), (320, 300),
+                     widgets=["example.png", "image"],
+                     outputs=[("IMAGE", "IMAGE"), ("MASK", "MASK")],
+                     mode=mode,
+                     title="Image %d%s" % (i + 1, suffix))
+        scale = g.add("ImageScaleToTotalPixels", (430, y), (320, 82),
+                      # upscale_method, megapixels, resolution_steps
+                      widgets=["lanczos", 1.0, 1],
+                      inputs=[("image", "IMAGE")],
+                      outputs=[("IMAGE", "IMAGE")],
+                      mode=mode)
+        encode = g.add("VAEEncode", (430, y + 120), (300, 46),
+                       inputs=[("pixels", "IMAGE"), ("vae", "VAE")],
+                       outputs=[("LATENT", "LATENT")],
+                       mode=mode)
+        ref = g.add("ReferenceLatent", (880, y), (300, 58),
+                    inputs=[("conditioning", "CONDITIONING"), ("latent", "LATENT")],
+                    outputs=[("CONDITIONING", "CONDITIONING")],
+                    mode=mode,
+                    title="Reference %d" % (i + 1))
+
+        g.connect(load, 0, scale, 0)
+        g.connect(scale, 0, encode, 0)
+        g.connect(vae, 0, encode, 1)
+        g.connect(upstream, slot, ref, 0)
+        g.connect(encode, 0, ref, 1)
+        upstream, slot = ref, 0
+        if i == 0:
+            first_scaled = scale
+
+    guidance = g.add("FluxGuidance", (1360, 40), (300, 58),
+                     widgets=[GUIDANCE],
+                     inputs=[("conditioning", "CONDITIONING")],
+                     outputs=[("CONDITIONING", "CONDITIONING")])
+    zero = g.add("ConditioningZeroOut", (1360, 140), (300, 46),
+                 inputs=[("conditioning", "CONDITIONING")],
+                 outputs=[("CONDITIONING", "CONDITIONING")],
+                 title="Negative (unused at cfg 1.0)")
+    # Match this to your source's aspect ratio — the output is generated at
+    # this size, not inherited from the reference images.
+    latent = g.add("EmptyFlux2LatentImage", (1360, 220), (300, 106),
+                   widgets=[1024, 1024, 1],
+                   outputs=[("LATENT", "LATENT")],
+                   title="Output size")
+    sampler = g.add("KSampler", (1360, 370), (340, 262),
+                    widgets=[0, "randomize", STEPS, CFG, "euler", "simple", 1.0],
+                    inputs=[("model", "MODEL"), ("positive", "CONDITIONING"),
+                            ("negative", "CONDITIONING"), ("latent_image", "LATENT")],
+                    outputs=[("LATENT", "LATENT")])
+    decode = g.add("VAEDecode", (1760, 40), (260, 50),
+                   inputs=[("samples", "LATENT"), ("vae", "VAE")],
+                   outputs=[("IMAGE", "IMAGE")])
+    save = g.add("SaveImage", (1760, 150), (420, 440),
+                 widgets=["flux2-klein/edit"],
+                 inputs=[("images", "IMAGE")])
+    compare = g.add("Image Comparer (rgthree)", (2220, 150), (420, 440),
+                    widgets=["list"],
+                    inputs=[("image_a", "IMAGE"), ("image_b", "IMAGE")],
+                    title="Image 1 vs result")
+
+    g.connect(lora, 1, text, 0)
+    g.connect(upstream, slot, guidance, 0)
+    g.connect(text, 0, zero, 0)
+    g.connect(lora, 0, sampler, 0)
+    g.connect(guidance, 0, sampler, 1)
+    g.connect(zero, 0, sampler, 2)
+    g.connect(latent, 0, sampler, 3)
+    g.connect(sampler, 0, decode, 0)
+    g.connect(vae, 0, decode, 1)
+    g.connect(decode, 0, save, 0)
+    g.connect(first_scaled, 0, compare, 0)
+    g.connect(decode, 0, compare, 1)
+    return g
+
+
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     out_dir = os.path.join(root, "workflows")
@@ -426,6 +541,7 @@ def main():
     targets = [
         ("flux2_klein_t2i.json", build_t2i),
         ("flux2_klein_inpaint.json", build_inpaint),
+        ("flux2_klein_multi_edit.json", build_multi_edit),
     ]
 
     ok = True
