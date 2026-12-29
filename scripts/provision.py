@@ -6,8 +6,10 @@ adding a LoRA never means editing code. Everything lands under $MODELS_DIR
 (default /workspace/models) in ComfyUI's standard subdirectories.
 
 The point of this script is what it *doesn't* do: on a restart with an
-unchanged config it makes no network calls at all. See `plan_file()` for the
-skip rules and `.provision-manifest.json` for the state it keeps.
+unchanged config it downloads nothing. Files listed one by one cost no network
+calls at all; a Hugging Face folder in LORAS costs one listing request, which
+is how new files in it get noticed. See `plan_file()` for the skip rules and
+`.provision-manifest.json` for the state it keeps.
 """
 
 import json
@@ -16,7 +18,8 @@ import re
 import shutil
 import subprocess
 import sys
-from urllib.parse import unquote, urlsplit
+from collections import namedtuple
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 MANIFEST_NAME = ".provision-manifest.json"
 
@@ -43,6 +46,18 @@ MODEL_EXTS = (
     ".gguf",
     ".onnx",
 )
+
+# What a folder in LORAS downloads. Everything else in there (README, sample
+# images, optimizer.pt from a training run) is not a LoRA and is left alone.
+LORA_EXTS = (".safetensors", ".sft")
+
+HF_ENDPOINT = "https://huggingface.co"
+
+# Size and content hash as reported by a Hugging Face folder listing.
+Listed = namedtuple("Listed", "size hash")
+
+# A folder to expand. kind is "buckets" or "models"; rev is None for buckets.
+HFFolder = namedtuple("HFFolder", "kind repo rev path")
 
 LICENCE_URL = "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B"
 
@@ -199,13 +214,87 @@ def parse_lora_entry(entry):
     return ensure_ext(name), url
 
 
-def parse_loras(raw):
-    out = []
+def parse_hf_folder(entry):
+    """A link to a whole bucket / repo / folder -> HFFolder, else None.
+
+    https://huggingface.co/buckets/me/loras                 the whole bucket
+    https://huggingface.co/buckets/me/loras/resolve/        same
+    https://huggingface.co/buckets/me/loras/tree/styles     one folder in it
+    https://huggingface.co/me/my-loras[/tree/main/styles]   a model repo
+    hf://buckets/me/loras, buckets/me/loras                 shorthand
+
+    A link that ends in a model filename is a single file, not a folder.
+    """
+    entry = entry.strip()
+    lowered = entry.lower()
+    if lowered.startswith("hf://"):
+        path = entry[len("hf://"):]
+    elif lowered.startswith("buckets/"):
+        path = entry
+    elif is_huggingface(entry):
+        path = urlsplit(entry).path
+    else:
+        return None
+
+    segs = [unquote(p) for p in path.split("?", 1)[0].split("/") if p]
+    if not segs or segs[-1].lower().endswith(MODEL_EXTS):
+        return None
+
+    if segs[0] == "buckets":
+        if len(segs) < 3:
+            return None
+        rest = segs[3:]
+        if rest and rest[0] in ("resolve", "tree"):
+            rest = rest[1:]
+        return HFFolder("buckets", "/".join(segs[1:3]), None, "/".join(rest))
+
+    if len(segs) < 2 or segs[0] in ("datasets", "spaces", "api"):
+        return None
+    rest = segs[2:]
+    rev = "main"
+    if rest:
+        if rest[0] not in ("resolve", "tree") or len(rest) < 2:
+            return None
+        rev, rest = rest[1], rest[2:]
+    return HFFolder("models", "/".join(segs[:2]), rev, "/".join(rest))
+
+
+def same_file(url):
+    """Comparison key: the same file with or without ?download=true."""
+    parts = urlsplit(url)
+    return parts.hostname, unquote(parts.path)
+
+
+def resolve_loras(raw, token):
+    """LORAS -> ([(subdir, filename, url, Listed or None)], complete).
+
+    complete is False when a folder could not be listed. The caller must not
+    prune then: "could not ask" is not the same as "no longer there".
+    """
+    singles, folders = [], []
     for entry in split_entries(raw):
+        folder = parse_hf_folder(entry)
+        if folder:
+            folders.append(folder)
+            continue
         parsed = parse_lora_entry(entry)
         if parsed:
-            out.append(("loras", parsed[0], parsed[1]))
-    return out
+            singles.append(("loras", parsed[0], parsed[1], None))
+
+    out = list(singles)
+    # A file that is also listed on its own keeps the name it was given there.
+    already = set(same_file(url) for _, _, url, _ in singles)
+    complete = True
+    for folder in folders:
+        found = expand_folder(folder, token)
+        if not found:
+            complete = False
+            continue
+        for name, url, listed in found:
+            if same_file(url) not in already:
+                already.add(same_file(url))
+                out.append(("loras", name, url, listed))
+    return out, complete
 
 
 def parse_extra_models(raw):
@@ -303,6 +392,96 @@ def remote_size(url, token):
             except ValueError:
                 pass
     return size
+
+
+def list_folder(folder, token):
+    """Every file under an HFFolder as the API's dicts, or None on failure."""
+    url = "%s/api/%s/%s/tree" % (HF_ENDPOINT, folder.kind, quote(folder.repo))
+    if folder.rev:
+        url += "/" + quote(folder.rev, safe="")
+    if folder.path:
+        url += "/" + quote(folder.path)
+    url += "?recursive=true"
+
+    items = []
+    while url:
+        # Never follow a paging link off Hugging Face with the token attached.
+        auth, stdin_data = curl_common(token if is_huggingface(url) else "")
+        cmd = ["curl", "-sSL", "--max-time", "60", "--retry", "3",
+               "-w", "\n%{http_code}\n%header{link}"] + auth + ["--", url]
+        try:
+            proc = subprocess.run(cmd, input=stdin_data, stdout=subprocess.PIPE,
+                                  universal_newlines=True)
+        except OSError as exc:
+            log("ERROR: could not run curl (%s)" % exc)
+            return None
+        parts = proc.stdout.rsplit("\n", 2)
+        code = parts[1] if len(parts) == 3 else "000"
+        if proc.returncode != 0 or code != "200":
+            log("ERROR: could not list %s (HTTP %s)." % (folder_name(folder), code))
+            if code in ("401", "403", "404"):
+                log("       Check the link. If it is private, HF_TOKEN must belong to an")
+                log("       account that can read it%s."
+                    % ("" if token else " — HF_TOKEN is empty right now"))
+            return None
+        try:
+            page = json.loads(parts[0])
+        except ValueError:
+            page = None
+        if not isinstance(page, list):
+            log("ERROR: unexpected listing for %s" % folder_name(folder))
+            return None
+        items.extend(i for i in page
+                     if isinstance(i, dict) and i.get("type") == "file")
+        following = re.search(r'<([^>]+)>;\s*rel="next"', parts[2])
+        url = urljoin(url, following.group(1)) if following else None
+    return items
+
+
+def folder_name(folder):
+    prefix = "buckets/" if folder.kind == "buckets" else ""
+    return prefix + folder.repo + ("/" + folder.path if folder.path else "")
+
+
+def expand_folder(folder, token):
+    """HFFolder -> [(filename relative to the folder, url, Listed)].
+
+    Subfolders are kept, so a/x.safetensors and b/x.safetensors don't collide;
+    ComfyUI shows them as "a/x.safetensors" in the dropdown.
+    """
+    items = list_folder(folder, token)
+    if items is None:
+        log("       Keeping whatever is already on the volume.")
+        return []
+
+    base = "%s/%s%s/resolve/" % (
+        HF_ENDPOINT, "buckets/" if folder.kind == "buckets" else "",
+        quote(folder.repo))
+    if folder.rev:
+        base += quote(folder.rev, safe="") + "/"
+    # The bucket API matches on a string prefix: asking for "style" also
+    # returns "styles-old/...". Only keep what is really inside the folder.
+    prefix = folder.path + "/" if folder.path else ""
+
+    out = []
+    for item in items:
+        path = item.get("path") or ""
+        if not path.startswith(prefix) or not path.lower().endswith(LORA_EXTS):
+            continue
+        name = path[len(prefix):]
+        if any(seg in ("", ".", "..") for seg in name.split("/")):
+            log("skipping suspicious path in %s: %r" % (folder_name(folder), path))
+            continue
+        lfs = item.get("lfs") or {}
+        out.append((name, base + quote(path),
+                    Listed(item.get("size"),
+                           item.get("xetHash") or lfs.get("oid") or item.get("oid"))))
+    if out:
+        log("%s: %d LoRA file(s)" % (folder_name(folder), len(out)))
+    else:
+        log("WARNING: no %s files in %s — check the path"
+            % (" / ".join(LORA_EXTS), folder_name(folder)))
+    return out
 
 
 def parse_curl_stats(text):
@@ -420,19 +599,32 @@ def explain_failure(rc, http_code, url, part):
 # planning
 # --------------------------------------------------------------------------
 
-def plan_file(key, path, url, manifest, token, force, skip_size_check):
+def plan_file(key, path, url, manifest, token, force, skip_size_check,
+              listed=None):
     """Decide what to do with one file.
 
     Returns (action, remote_size) where action is 'download' or 'skip'.
+    listed is what the folder listing said about it, if it came from one.
     """
+    known_size = listed.size if listed else None
     if force:
-        return "download", None
+        return "download", known_size
 
     if not os.path.exists(path):
-        return "download", None
+        return "download", known_size
 
     local_size = os.path.getsize(path)
     record = manifest.get(key)
+
+    if listed and not skip_size_check:
+        # The listing already answered everything a HEAD would, plus a hash —
+        # which matters, because two LoRAs of the same rank are the same size.
+        old_hash = (record or {}).get("hash")
+        if local_size == listed.size and old_hash in (None, listed.hash):
+            manifest[key] = {"url": url, "size": local_size, "hash": listed.hash}
+            return "skip", None
+        log("  %s: changed on Hugging Face — re-downloading" % key)
+        return "download", listed.size
 
     # Known file, unchanged config: the fast path — no network call at all.
     if record and record.get("url") == url and record.get("size") == local_size:
@@ -527,14 +719,16 @@ def main():
     for sub in SUBDIRS:
         os.makedirs(os.path.join(models_dir, sub), exist_ok=True)
 
+    # (subdir, filename, url, Listed or None)
     queue = []
     if want_base:
-        queue.extend(BASE_MODELS)
+        queue.extend(entry + (None,) for entry in BASE_MODELS)
     else:
         log("DOWNLOAD_BASE_MODELS is off — skipping the Klein base stack")
-    loras = parse_loras(env_str("LORAS"))
+    loras, loras_complete = resolve_loras(env_str("LORAS"), token)
     queue.extend(loras)
-    queue.extend(parse_extra_models(env_str("EXTRA_MODELS")))
+    queue.extend(entry + (None,)
+                 for entry in parse_extra_models(env_str("EXTRA_MODELS")))
 
     if not token and want_base:
         log()
@@ -553,19 +747,18 @@ def main():
     failures = []
     seen = set()
 
-    for subdir, filename, url in queue:
+    for subdir, filename, url, listed in queue:
         key = "%s/%s" % (subdir, filename)
         if key in seen:
             log("%s listed more than once, using the first entry" % key)
             continue
         seen.add(key)
 
-        dest_dir = os.path.join(models_dir, subdir)
-        os.makedirs(dest_dir, exist_ok=True)
-        path = os.path.join(dest_dir, filename)
+        path = os.path.join(models_dir, subdir, filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
 
         action, remote = plan_file(key, path, url, manifest, token, force,
-                                   skip_size_check)
+                                   skip_size_check, listed)
         if action == "skip":
             skipped += 1
             log("skip     %s" % key)
@@ -586,7 +779,17 @@ def main():
             continue
 
         size = result["size"]
+        if listed and size != listed.size:
+            log("ERROR: got %s, expected %s — discarding it"
+                % (human(size), human(listed.size)))
+            remove_quietly(path)
+            failed += 1
+            failures.append(key)
+            continue
+
         manifest[key] = {"url": url, "size": size}
+        if listed:
+            manifest[key]["hash"] = listed.hash
         save_manifest(manifest_path, manifest)
         downloaded += 1
         moved, secs = result["bytes"], result["seconds"]
@@ -598,8 +801,10 @@ def main():
         else:
             log("         ok, %s" % human(size))
 
-    if env_bool("PRUNE_LORAS", False):
-        wanted = set("loras/%s" % name for _, name, _ in loras)
+    if env_bool("PRUNE_LORAS", False) and not loras_complete:
+        log("PRUNE_LORAS: a folder in LORAS could not be read, so nothing is pruned")
+    elif env_bool("PRUNE_LORAS", False):
+        wanted = set("loras/%s" % name for _, name, _, _ in loras)
         if prune_loras(models_dir, manifest, wanted):
             save_manifest(manifest_path, manifest)
 

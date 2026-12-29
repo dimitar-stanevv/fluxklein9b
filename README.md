@@ -19,8 +19,27 @@ Makefile                          make check / build / run / workflows
 ```
 
 No LoRA is baked into the image or the workflows — they ship with placeholder
-rows, all switched off. Point `LORAS` at your own files and they land on the
-volume on the next boot.
+rows, all switched off. Point `LORAS` at your own Hugging Face bucket, and
+everything in it lands on the volume on the next boot.
+
+## Your LoRAs
+
+Set one line, once:
+
+```
+LORAS=https://huggingface.co/buckets/<you>/<bucket>
+```
+
+Each boot lists the bucket and downloads every `.safetensors` that isn't on the
+volume yet, or that changed since. Upload a new LoRA, start a pod, done.
+
+- One folder only: `https://huggingface.co/buckets/<you>/<bucket>/resolve/<folder>`.
+- A model repo works too: `https://huggingface.co/<you>/<repo>`.
+- A link ending in a filename (what HF's *copy download link* gives you) still
+  means just that one file. `name.safetensors=<url>` saves it under another name.
+- One entry per line; folders and single files can be mixed.
+- A private bucket needs an `HF_TOKEN` that can read it.
+- LoRAs deleted from the bucket stay on the volume unless `PRUNE_LORAS=true`.
 
 ## What's different from Flux 1
 
@@ -77,7 +96,10 @@ source URL and byte size of everything it fetched. On each boot:
    `Content-Length`, skip if equal
 4. sizes differ → re-download
 
-So adding one line to `LORAS` fetches exactly that one file. Downloads go to
+So adding one line to `LORAS` fetches exactly that one file. For files that come
+from a folder link, one listing request per boot replaces steps 2–4: it carries
+each file's size and content hash, so a LoRA replaced under the same name is
+re-downloaded even when its size didn't change. Downloads go to
 `.part` and are renamed on success, so an interrupted pod won't leave a
 truncated file that looks valid — and `curl -C -` resumes it.
 
