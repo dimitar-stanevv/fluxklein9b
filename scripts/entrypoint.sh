@@ -24,8 +24,9 @@ is_mounted() {
 # --- 0. global volume? ------------------------------------------------------
 # A Runpod global volume works in every data center, but it is object storage:
 # no atomic rename, no file locks, no chmod. So only files written once live
-# there (models, copies of finished images and workflows). ComfyUI itself keeps
-# working in $WORKSPACE on the pod's own disk.
+# there (models and copies of your workflows). ComfyUI itself works
+# in $WORKSPACE on the pod's own disk, and so do the models: they are copied over
+# at boot, because ComfyUI reads with one stream and that takes minutes remotely.
 #
 # GLOBAL_DIR=auto (default)  use /workspace-global/fluxklein9b if mounted
 # GLOBAL_DIR=/some/path      use that folder
@@ -38,21 +39,17 @@ case "$GLOBAL_DIR" in
 esac
 
 if [ -n "$GLOBAL_DIR" ]; then
-    # Wins over MODELS_DIR on purpose: the image always sets that one.
-    MODELS_DIR="$GLOBAL_DIR/models"
-    export STAGING_DIR="$WORKSPACE/.staging"
-    log "global volume: models, images and workflows are kept in $GLOBAL_DIR"
+    export GLOBAL_MODELS="$GLOBAL_DIR/models"
+    log "global volume: models and workflows are kept in $GLOBAL_DIR"
 else
-    export STAGING_DIR=""
+    export GLOBAL_MODELS=""
 fi
 export MODELS_DIR
 
 # --- 1. is the volume actually attached? -----------------------------------
 if [ -z "$GLOBAL_DIR" ] && ! is_mounted "$WORKSPACE"; then
-    log "WARNING: $WORKSPACE is not a mountpoint."
-    log "WARNING: everything downloaded now lives in the container and dies with it."
-    log "WARNING: attach your network volume with mount path $WORKSPACE, or you will"
-    log "WARNING: pay to download ~35 GB again on the next boot."
+    log "no volume attached: models are downloaded fresh, and images and edited"
+    log "workflows are gone when this pod is deleted, so save what you want to keep"
 fi
 
 # --- 2. layout -------------------------------------------------------------
@@ -96,7 +93,7 @@ log "wrote $COMFY_DIR/extra_model_paths.yaml (base_path=$MODELS_DIR)"
 # --- 3b. bring back workflows saved by earlier pods -------------------------
 # Before seeding, so your edited copy of a bundled workflow wins.
 if [ -n "$GLOBAL_DIR" ]; then
-    mkdir -p "$GLOBAL_DIR/workflows" "$GLOBAL_DIR/output"
+    mkdir -p "$GLOBAL_DIR/workflows"
     python /opt/scripts/sync_global.py restore \
         "$GLOBAL_DIR/workflows" "$WORKSPACE/user/default/workflows" \
         || log "WARNING: could not restore workflows from the global volume"
@@ -117,11 +114,23 @@ done
 shopt -u nullglob
 
 # --- 5. models -------------------------------------------------------------
+# ComfyUI waits for the Klein stack only. LoRAs arrive while it starts; press R
+# in the browser if the list was opened before the log says they are here.
 if is_true "${SKIP_PROVISION:-false}"; then
     log "SKIP_PROVISION is set — not checking or downloading any models"
+    if [ -n "$GLOBAL_DIR" ]; then
+        log "models are linked from the global volume, so the first image is slow"
+        python -c 'import os, sys; sys.path.insert(0, "/opt/scripts"); import fastfetch
+fastfetch.link_rest(os.environ["GLOBAL_MODELS"], os.environ["MODELS_DIR"])' || true
+    fi
 else
-    python /opt/scripts/provision.py \
+    python /opt/scripts/provision.py main \
         || log "WARNING: provisioning reported an error; starting ComfyUI anyway"
+    log "models ready after $((SECONDS - BOOT_STARTED))s"
+    {
+        python /opt/scripts/provision.py loras && log "LoRAs ready"
+        if [ -n "$GLOBAL_DIR" ]; then python /opt/scripts/provision.py upload; fi
+    } &
 fi
 
 # --- 6. one-off pip packages, for trying a node without a rebuild -----------
@@ -139,19 +148,9 @@ for req in "$WORKSPACE"/custom_nodes/*/requirements.txt; do
 done
 shopt -u nullglob
 
-# --- 8. copy finished images and workflows to the global volume -------------
-# Every new pod starts numbering at ComfyUI_00001_.png, so each one gets its own
-# folder: a shared one would overwrite the images of earlier pods. The name is
-# kept next to the images, so it survives exactly as long as the numbering does.
+# --- 8. keep edited workflows on the global volume --------------------------
 if [ -n "$GLOBAL_DIR" ]; then
-    name_file="$WORKSPACE/output/.global-folder"
-    if [ ! -s "$name_file" ]; then
-        echo "$(date -u +%Y-%m-%d_%H%M%S)_${RUNPOD_POD_ID:-local}" > "$name_file"
-    fi
-    OUTPUT_COPY="$GLOBAL_DIR/output/$(cat "$name_file")"
-    log "images are copied to $OUTPUT_COPY a few seconds after they finish"
     python /opt/scripts/sync_global.py watch \
-        "$WORKSPACE/output" "$OUTPUT_COPY" \
         "$WORKSPACE/user/default/workflows" "$GLOBAL_DIR/workflows" &
 fi
 

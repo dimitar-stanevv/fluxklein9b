@@ -5,10 +5,16 @@
 #   "no kernel image is available for execution on the device"
 # hence the cu128 wheel index below. cu128 also covers Ada (4090) and Ampere.
 #
-# No model weights are baked in — they live on the network volume.
-FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+# No model weights are baked in — they live on a volume or are downloaded.
+#
+# Plain Ubuntu, not nvidia/cuda: the torch wheels bring their own CUDA and cuDNN
+# libraries, so that base only added a second copy (2.8 GB to download on every
+# machine that does not have this image yet). The driver comes from the host.
+FROM ubuntu:24.04
 
-ENV DEBIAN_FRONTEND=noninteractive \
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
+    DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     HF_HUB_ENABLE_HF_TRANSFER=1

@@ -59,7 +59,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          push: true
+          # zstd unpacks several times faster than gzip, and unpacking is most of
+          # the wait when a pod lands on a machine without this image.
+          outputs: type=image,push=true,compression=zstd,compression-level=9,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

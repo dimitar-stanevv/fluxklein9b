@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep images and workflows on a global volume without ComfyUI writing there.
+"""Keep workflows on a global volume without ComfyUI writing there.
 
 A Runpod global volume is object storage: no atomic rename, no chmod, slow
 small writes. So ComfyUI works on the pod's own disk and this copies finished

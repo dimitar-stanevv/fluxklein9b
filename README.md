@@ -10,7 +10,8 @@ Dockerfile                        image for the RunPod template
 .github/workflows/build.yml       CI build + publish to GHCR
 scripts/entrypoint.sh             wires ComfyUI to the volume, then launches
 scripts/provision.py              idempotent downloader (models + LoRAs)
-scripts/sync_global.py            copies images + workflows to a global volume
+scripts/fastfetch.py              parallel copies and downloads
+scripts/sync_global.py            copies workflows to a global volume
 workflows/flux2_klein_t2i.json        text to image, with a LoRA stack
 workflows/flux2_klein_inpaint.json    LanPaint inpainting
 workflows/flux2_klein_multi_edit.json  multi-reference instruction editing
@@ -103,12 +104,11 @@ from a folder link, one listing request per boot replaces steps 2–4: it carrie
 each file's size and content hash, so a LoRA replaced under the same name is
 re-downloaded even when its size didn't change. Downloads go to
 `.part` and are renamed on success, so an interrupted pod won't leave a
-truncated file that looks valid — and `curl -C -` resumes it.
+truncated file that looks valid.
 
-Before any download it checks free space against the remote size and refuses
-to start if it can't fit, rather than filling the volume and dying at 60%.
-Permanent failures (401/403/404, out of disk) fail immediately with a single
-explanatory line instead of five pointless retries.
+Files known to be too big for the free space are refused, rather than filling the
+disk and dying at 60%. Permanent failures (401/403/404, out of disk) fail
+immediately with an explanation instead of five pointless retries.
 
 ## Setup
 
@@ -170,36 +170,47 @@ files that are written once:
 
 | On the global volume (`/workspace-global/fluxklein9b/`) | On the pod's own disk (`/workspace`) |
 |---|---|
-| `models/`: the Klein stack and your LoRAs | download staging |
-| `output/<date>_<pod id>/`: copies of your images | ComfyUI's own output and input folders |
-| `workflows/`: copies of your workflows | nodes installed through ComfyUI-Manager |
+| `models/`: the Klein stack and your LoRAs | a copy of them, made on every boot |
+| `workflows/`: copies of your workflows | images, inputs, nodes installed through ComfyUI-Manager |
 
-Workflows saved by earlier pods are put back on every boot. Images and
-workflows are copied over about 10 seconds after they are written.
+ComfyUI reads a model with a single stream, which took 6 minutes straight from a
+global volume. So every boot copies the models to the pod's own disk first, 16
+pieces at a time. LoRAs follow while ComfyUI starts: if one is missing from the
+list, wait for `LoRAs ready` in the log and press **R**. New files are downloaded
+to the pod and sent to the volume afterwards.
+
+Workflows saved by earlier pods are put back on every boot, and edits are copied
+over about 10 seconds after you save them. Generated images are not: save the
+ones you want before you delete the pod.
 
 **Setup.** Same template settings as above, except:
 
 1. **Storage → New volume → Global volume.** There is no size or data center.
-2. Container disk **50 GB**, volume disk **0**. The largest model (18 GB) passes
-   through this disk on the first boot.
+2. Container disk **35 GB plus your LoRAs plus 10 GB**, volume disk **0**.
 3. When deploying, attach the global volume and set its mount path to
    **`/workspace-global`**. Runpod suggests `/workspace`, which would put
    everything on object storage.
 
-The log should say `global volume: models, images and workflows are kept in
+The log should say `global volume: models and workflows are kept in
 /workspace-global/fluxklein9b`.
 
 **Good to know**
 
-- Wait for the `[sync] saved ...` line of your last image before you delete a pod.
 - Input images and nodes installed through ComfyUI-Manager are gone with the
   pod. Add nodes you always need to the Dockerfile.
 - A workflow you delete comes back on the next pod. Delete it in `workflows/`
   on the global volume too.
 - The first 100 GB across all your global volumes is free, then $0.09/GB/month,
   plus small request fees. At a $0 balance they are deleted after 15 days.
-- Models are read from the global volume once per pod. Runpod publishes no speed
-  for that, so time it before you rely on it.
+- On the very first pod, keep it running until the log says the new files were
+  saved to the global volume.
+
+## No volume at all
+
+Attach nothing and every pod downloads the models from Hugging Face, also in
+parallel. Same container disk size as above. Nothing to pay for, but images and
+edited workflows die with the pod, and a pod can't start while Hugging Face is
+down.
 
 ## The workflows
 

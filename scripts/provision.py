@@ -10,6 +10,17 @@ unchanged config it downloads nothing. Files listed one by one cost no network
 calls at all; a Hugging Face folder in LORAS costs one listing request, which
 is how new files in it get noticed. See `plan_file()` for the skip rules and
 `.provision-manifest.json` for the state it keeps.
+
+With a global volume (GLOBAL_MODELS) the files are kept there and copied to the
+pod's own disk, because ComfyUI reads with a single stream and that is slow on
+any remote volume. Anything not on the volume yet is downloaded straight to the
+pod and sent to the volume afterwards.
+
+Usage: provision.py [main|loras|upload]
+  main    the Klein stack and EXTRA_MODELS: what ComfyUI needs to start
+  loras   LORAS, while ComfyUI is already starting
+  upload  send new files to the global volume
+Without an argument: all three.
 """
 
 import json
@@ -18,9 +29,11 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, unquote, urljoin, urlsplit
+
+import fastfetch
 
 MANIFEST_NAME = ".provision-manifest.json"
 
@@ -138,14 +151,9 @@ def rate(num_bytes, seconds):
     return "%s/s" % human(num_bytes / seconds)
 
 
-def staging_dir():
-    """Local folder to download into first, or "" to download in place.
-
-    Set by entrypoint.sh when the models live on a global volume. That is
-    object storage: no atomic rename and no appending, which is exactly what
-    a resumable .part download needs. So download locally, then copy once.
-    """
-    return env_str("STAGING_DIR")
+def store_dir():
+    """The models folder on a global volume, or "" without one."""
+    return env_str("GLOBAL_MODELS")
 
 
 def free_space(path):
@@ -350,12 +358,15 @@ def load_manifest(path):
     return {}
 
 
-def save_manifest(path, manifest):
-    """Write after every file — a killed pod should not lose the record."""
-    # No atomic rename on a global volume, so write in place there. A manifest
-    # cut short is unreadable, and load_manifest() then starts a fresh one.
-    tmp = path if staging_dir() else path + ".tmp"
+def save_manifest(path, manifest, in_place=False):
+    """Write after every step — a killed pod should not lose the record.
+
+    in_place for a global volume, which has no atomic rename. A manifest cut
+    short is unreadable, and load_manifest() then starts a fresh one.
+    """
+    tmp = path if in_place else path + ".tmp"
     try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=2, sort_keys=True)
             fh.write("\n")
@@ -498,116 +509,6 @@ def expand_folder(folder, token):
     return out
 
 
-def parse_curl_stats(text):
-    """Pull the -w line off curl's stdout: http code, bytes, seconds."""
-    lines = [ln for ln in (text or "").strip().splitlines() if ln.strip()]
-    if not lines:
-        return {}
-    parts = lines[-1].split()
-    if len(parts) != 3:
-        return {}
-    try:
-        return {"code": int(parts[0]), "bytes": float(parts[1]),
-                "seconds": float(parts[2])}
-    except ValueError:
-        return {}
-
-
-def download(url, dest, token):
-    """curl to <dest>.part, then rename. Never leave a truncated real file.
-
-    With a staging folder the .part lives there and is copied to dest instead.
-    """
-    part = part_path(dest)
-    os.makedirs(os.path.dirname(part), exist_ok=True)
-    auth, stdin_data = curl_common(token if is_huggingface(url) else "")
-    stats = {}
-
-    def run(resume):
-        # curl's *default* progress meter, not --progress-bar: the plain bar
-        # shows a percentage and nothing else, which tells you nothing useful
-        # when an 18 GB file is crawling. The default meter has live speed and
-        # ETA. It goes to stderr; the -w summary comes back on stdout.
-        #
-        # Plain --retry, NOT --retry-all-errors: the latter retries permanent
-        # failures too, so a 403 or a full disk burns five attempts and ~30s
-        # of backoff while burying the real cause in warnings. Bare --retry
-        # covers only what is actually transient (timeouts, 408, 429, 5xx).
-        cmd = ["curl", "-fL", "--retry", "5", "--retry-connrefused",
-               "-w", "%{http_code} %{size_download} %{time_total}\n"]
-        if resume:
-            cmd += ["-C", "-"]
-        cmd += auth + ["-o", part, "--", url]
-        proc = subprocess.run(cmd, input=stdin_data, stdout=subprocess.PIPE,
-                              universal_newlines=True)
-        stats.update(parse_curl_stats(proc.stdout))
-        return proc.returncode
-
-    rc = run(resume=os.path.exists(part))
-    # 33: server has no ranged-request support. 36: bad resume offset.
-    if rc in (33, 36) and os.path.exists(part):
-        log("         resume rejected by the server, restarting from zero")
-        remove_quietly(part)
-        rc = run(resume=False)
-
-    if rc != 0:
-        explain_failure(rc, stats.get("code"), url, part)
-        return None
-    if not os.path.exists(part):
-        log("ERROR: curl reported success but wrote nothing for %s" % url)
-        return None
-
-    if staging_dir():
-        if not copy_to_volume(part, dest):
-            return None
-    else:
-        os.replace(part, dest)
-    return {
-        "size": os.path.getsize(dest),
-        # Bytes moved *this run* — smaller than size when a .part was resumed.
-        "bytes": stats.get("bytes"),
-        "seconds": stats.get("seconds"),
-    }
-
-
-def part_path(dest):
-    """Where the unfinished download of dest goes."""
-    staging = staging_dir()
-    if not staging:
-        return dest + ".part"
-    models_dir = env_str("MODELS_DIR", "/workspace/models")
-    return os.path.join(staging, os.path.relpath(dest, models_dir) + ".part")
-
-
-def copy_to_volume(part, dest):
-    """Copy a finished download to the global volume and drop the local one.
-
-    Contents only: shutil.move/copy2 would chmod, which a global volume
-    refuses. If the copy fails, the local file stays so the next boot does not
-    download it again.
-    """
-    size = os.path.getsize(part)
-    started = time.time()
-    try:
-        with open(part, "rb") as fsrc, open(dest, "wb") as fdst:
-            shutil.copyfileobj(fsrc, fdst, 64 * 1024 * 1024)
-        written = os.path.getsize(dest)
-    except OSError as exc:
-        log("ERROR: could not copy to the global volume: %s" % exc)
-        remove_quietly(dest)
-        return False
-    if written != size:
-        log("ERROR: global volume has %s of %s after the copy"
-            % (human(written), human(size)))
-        remove_quietly(dest)
-        return False
-    secs = time.time() - started
-    log("         copied to the global volume in %s (%s)"
-        % (human_time(secs), rate(size, secs)))
-    remove_quietly(part)
-    return True
-
-
 def remove_quietly(path):
     try:
         if os.path.exists(path):
@@ -618,44 +519,21 @@ def remove_quietly(path):
     return False
 
 
-def explain_failure(rc, http_code, url, part):
-    """Say what actually went wrong, in one line, instead of retry noise."""
-    if rc == 23:
-        # Write error. On a network volume this is essentially always ENOSPC.
-        log("ERROR: out of disk space while writing this file.")
-        if remove_quietly(part):
-            log("       removed the partial download to free the space back.")
-        if staging_dir():
-            log("       Deploy with a bigger container disk (50 GB is plenty).")
-        else:
-            log("       Grow the network volume, or delete something under "
-                "$MODELS_DIR, then restart.")
-        return
-
-    if http_code in (401, 403):
-        log("ERROR: HTTP %s — authorised but not permitted." % http_code)
-        log("       This repo is gated. Accept the licence at %s while logged"
-            % LICENCE_URL)
-        log("       in as the account owning HF_TOKEN, and make sure the token")
-        log("       is a classic Read token (fine-grained tokens need the")
-        log("       'public gated repos' scope ticked explicitly).")
-        log("       Check which account it is:")
+def explain_failure(key, url, error):
+    """Say what actually went wrong, in a few lines, instead of retry noise."""
+    log("ERROR: %s: %s" % (key, error))
+    if error.code in (401, 403):
+        log("       Authorised but not permitted. If this is the Klein model, accept")
+        log("       the licence at %s while logged in" % LICENCE_URL)
+        log("       as the account owning HF_TOKEN, and make sure the token is a")
+        log("       classic Read token (fine-grained tokens need the 'public gated")
+        log("       repos' scope ticked explicitly). Check which account it is:")
         log("         curl -s -H \"Authorization: Bearer $HF_TOKEN\" "
             "https://huggingface.co/api/whoami-v2")
-        # A permanent failure will never resume; don't hoard the bytes.
-        remove_quietly(part)
-        return
-
-    if http_code == 404:
-        log("ERROR: HTTP 404 — no such file. Check the URL: %s" % url)
-        remove_quietly(part)
-        return
-
-    if http_code and http_code >= 400:
-        log("ERROR: HTTP %s for %s" % (http_code, url))
-        return
-
-    log("ERROR: curl exited %d for %s" % (rc, url))
+    elif error.code == 404:
+        log("       No such file. Check the URL: %s" % url)
+    elif "disk space" in str(error):
+        log("       Deploy with a bigger container disk, or grow the network volume.")
 
 
 # --------------------------------------------------------------------------
@@ -711,59 +589,18 @@ def plan_file(key, path, url, manifest, token, force, skip_size_check,
     return "download", remote
 
 
-def ensure_room(path, url, token, remote):
-    """Refuse to start a download that cannot possibly fit.
-
-    Filling the volume and dying at 60% is the worst outcome: the dead .part
-    keeps the space, so every later boot retries and fails a bit faster. If
-    the file already on disk is provably the wrong size and there is no room
-    for both, drop it first — we have already decided to replace it.
-    """
-    if remote is None:
-        remote = remote_size(url, token)
-    if remote is None:
-        return True  # unknown size; let curl try
-
-    staging = staging_dir()
-    if staging:
-        # The global volume grows by itself; the pod's own disk can run out.
-        # A .part from an interrupted boot counts as space already paid for.
-        part = part_path(path)
-        have = os.path.getsize(part) if os.path.exists(part) else 0
-        avail = free_space(staging)
-        need = max(remote - have, 0) + FREE_SPACE_MARGIN
-        if avail is None or avail >= need:
-            return True
-        log("ERROR: not enough space on the pod's own disk. Need %s, have %s."
-            % (human(need), human(avail)))
-        log("       Files pass through %s on the way to the global volume."
-            % staging)
-        log("       Deploy with a bigger container disk (50 GB is plenty).")
+def on_store(store, key, url, listed, records):
+    """Is a complete, current copy of this file on the global volume?"""
+    record = records.get(key)
+    if not record or record.get("url") != url:
         return False
-
-    avail = free_space(os.path.dirname(path))
-    if avail is None:
-        return True
-
-    need = remote + FREE_SPACE_MARGIN
-    if avail >= need:
-        return True
-
-    if os.path.exists(path):
-        stale = os.path.getsize(path)
-        log("         not enough room for both copies (%s free, needs %s)"
-            % (human(avail), human(need)))
-        log("         the local copy is the wrong size, so removing it first")
-        if remove_quietly(path):
-            avail = free_space(os.path.dirname(path)) or 0
-            if avail >= need:
-                return True
-            log("         still short after freeing %s" % human(stale))
-
-    log("ERROR: not enough free space. Need %s, have %s."
-        % (human(need), human(avail)))
-    log("       Grow the network volume or delete something under $MODELS_DIR.")
-    return False
+    if listed and (record.get("size") != listed.size
+                   or record.get("hash") not in (None, listed.hash)):
+        return False
+    try:
+        return os.path.getsize(os.path.join(store, key)) == record.get("size")
+    except OSError:
+        return False
 
 
 def prune_loras(models_dir, manifest, wanted_keys):
@@ -786,131 +623,183 @@ def prune_loras(models_dir, manifest, wanted_keys):
 
 # --------------------------------------------------------------------------
 
-def main():
-    models_dir = env_str("MODELS_DIR", "/workspace/models")
-    manifest_path = os.path.join(models_dir, MANIFEST_NAME)
-    token = env_str("HF_TOKEN")
-
+def fetch_queue(queue, models_dir, manifest, token):
+    """Bring every (subdir, filename, url, Listed or None) to models_dir."""
     force = env_bool("FORCE_REDOWNLOAD", False)
     skip_size_check = env_bool("SKIP_SIZE_CHECK", False)
-    want_base = env_bool("DOWNLOAD_BASE_MODELS", True)
+    store = store_dir()
+    stored = load_manifest(os.path.join(store, MANIFEST_NAME)) if store else {}
 
-    log("models dir: %s" % models_dir)
-    if staging_dir():
-        os.makedirs(staging_dir(), exist_ok=True)
-        log("staging:    %s (models are on a global volume)" % staging_dir())
-    for sub in SUBDIRS:
-        os.makedirs(os.path.join(models_dir, sub), exist_ok=True)
-
-    # (subdir, filename, url, Listed or None)
-    queue = []
-    if want_base:
-        queue.extend(entry + (None,) for entry in BASE_MODELS)
-    else:
-        log("DOWNLOAD_BASE_MODELS is off — skipping the Klein base stack")
-    loras, loras_complete = resolve_loras(env_str("LORAS"), token)
-    queue.extend(loras)
-    queue.extend(entry + (None,)
-                 for entry in parse_extra_models(env_str("EXTRA_MODELS")))
-
-    if not token and want_base:
-        log()
-        log("!" * 70)
-        log("HF_TOKEN is empty. flux-2-klein-9b.safetensors is in a gated repo")
-        log("and will 401 without it.")
-        log("Accept the licence at %s, create a classic Read token, and set" % LICENCE_URL)
-        log("HF_TOKEN as a RunPod Secret. Carrying on — the ungated files")
-        log("(text encoder, VAE) will still download.")
-        log("!" * 70)
-        log()
-
-    manifest = load_manifest(manifest_path)
-    downloaded = skipped = failed = 0
-    total_bytes = total_seconds = 0.0
-    failures = []
-    seen = set()
-
+    wanted, seen, skipped = [], set(), 0
     for subdir, filename, url, listed in queue:
         key = "%s/%s" % (subdir, filename)
         if key in seen:
             log("%s listed more than once, using the first entry" % key)
             continue
         seen.add(key)
-
-        path = os.path.join(models_dir, subdir, filename)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-
-        before = manifest.get(key)
-        action, remote = plan_file(key, path, url, manifest, token, force,
-                                   skip_size_check, listed)
+        path = os.path.join(models_dir, key)
+        if os.path.islink(path):  # left by link_rest() on an earlier boot
+            remove_quietly(path)
+        action, size = plan_file(key, path, url, manifest, token, force,
+                                 skip_size_check, listed)
         if action == "skip":
             skipped += 1
-            log("skip     %s" % key)
-            if manifest.get(key) != before:
-                save_manifest(manifest_path, manifest)
             continue
-
-        log("download %s" % key)
-        log("         <- %s" % url)
-        if not ensure_room(path, url, token, remote):
-            failed += 1
-            failures.append(key)
-            continue
-
-        result = download(url, path, token)
-        if result is None:
-            failed += 1
-            failures.append(key)
-            continue
-
-        size = result["size"]
-        if listed and size != listed.size:
-            log("ERROR: got %s, expected %s — discarding it"
-                % (human(size), human(listed.size)))
-            remove_quietly(path)
-            failed += 1
-            failures.append(key)
-            continue
-
-        manifest[key] = {"url": url, "size": size}
-        if listed:
-            manifest[key]["hash"] = listed.hash
-        save_manifest(manifest_path, manifest)
-        downloaded += 1
-        moved, secs = result["bytes"], result["seconds"]
-        if moved and secs:
-            total_bytes += moved
-            total_seconds += secs
-            log("         ok, %s in %s (%s average)"
-                % (human(size), human_time(secs), rate(moved, secs)))
+        if not force and store and on_store(store, key, url, listed, stored):
+            record = stored[key]
+            job = fastfetch.Job(path, src=os.path.join(store, key), size=record["size"])
         else:
-            log("         ok, %s" % human(size))
+            record = {"url": url}
+            if listed:
+                record["hash"] = listed.hash
+            job = fastfetch.Job(path, url=url, size=size,
+                                token=token if is_huggingface(url) else "")
+        wanted.append((key, job, dict(record)))
 
-    if env_bool("PRUNE_LORAS", False) and not loras_complete:
+    def run(batch):
+        for where, jobs in (("the global volume", [j for _, j, _ in batch if j.src]),
+                            ("the internet", [j for _, j, _ in batch if j.url])):
+            if jobs:
+                log("getting %d file(s) from %s" % (len(jobs), where))
+                moved, secs = fastfetch.fetch_all(jobs, log=log)
+                log("         %s in %s (%s)"
+                    % (human(moved), human_time(secs), rate(moved, secs)))
+
+    # Refuse what cannot fit, rather than filling the disk and dying at 60%.
+    avail = free_space(models_dir)
+    fits = []
+    for item in wanted:
+        need = (item[1].size or 0)
+        if avail is not None and need + FREE_SPACE_MARGIN > avail:
+            item[1].error = fastfetch.FetchError(
+                "not enough disk space: needs %s, %s free" % (human(need), human(avail)))
+            continue
+        if avail is not None:
+            avail -= need
+        fits.append(item)
+    run(fits)
+
+    # A bad copy on the volume must not cost the pod its model: download it.
+    again = []
+    for key, job, record in fits:
+        if job.error and job.src:
+            log("%s: %s; downloading it instead" % (key, job.error))
+            again.append((key, fastfetch.Job(job.dst, url=record["url"], size=record["size"],
+                          token=token if is_huggingface(record["url"]) else ""), record))
+    run(again)
+
+    failures = []
+    redone = set(key for key, _, _ in again)
+    for key, job, record in [w for w in wanted if w[0] not in redone] + again:
+        if job.error:
+            explain_failure(key, record["url"], job.error)
+            failures.append(key)
+            continue
+        record["size"] = job.size
+        manifest[key] = record
+    return len(wanted) - len(failures), skipped, failures
+
+
+def phase_main(models_dir, manifest, token):
+    queue = []
+    if env_bool("DOWNLOAD_BASE_MODELS", True):
+        queue.extend(entry + (None,) for entry in BASE_MODELS)
+        if not token:
+            log("!" * 70)
+            log("HF_TOKEN is empty. flux-2-klein-9b.safetensors is in a gated repo")
+            log("and will 401 without it, unless it is on your volume already.")
+            log("Accept the licence at %s, create a classic Read token, and set" % LICENCE_URL)
+            log("HF_TOKEN as a RunPod Secret. Carrying on.")
+            log("!" * 70)
+    else:
+        log("DOWNLOAD_BASE_MODELS is off — skipping the Klein base stack")
+    queue.extend(entry + (None,)
+                 for entry in parse_extra_models(env_str("EXTRA_MODELS")))
+    return fetch_queue(queue, models_dir, manifest, token)
+
+
+def phase_loras(models_dir, manifest, token):
+    loras, complete = resolve_loras(env_str("LORAS"), token)
+    result = fetch_queue(loras, models_dir, manifest, token)
+
+    if env_bool("PRUNE_LORAS", False) and not complete:
         log("PRUNE_LORAS: a folder in LORAS could not be read, so nothing is pruned")
     elif env_bool("PRUNE_LORAS", False):
         wanted = set("loras/%s" % name for _, name, _, _ in loras)
-        if prune_loras(models_dir, manifest, wanted):
-            save_manifest(manifest_path, manifest)
+        prune_loras(models_dir, manifest, wanted)
+        if store_dir():
+            path = os.path.join(store_dir(), MANIFEST_NAME)
+            stored = load_manifest(path)
+            if prune_loras(store_dir(), stored, wanted):
+                save_manifest(path, stored, in_place=True)
 
-    log()
-    log("-" * 60)
-    log("downloaded %d   skipped %d   failed %d" % (downloaded, skipped, failed))
-    if total_bytes and total_seconds:
-        log("transferred %s in %s (%s average)"
-            % (human(total_bytes), human_time(total_seconds),
-               rate(total_bytes, total_seconds)))
-    for key in failures:
-        log("  FAILED: %s" % key)
-    # A global volume has no fixed size, so its "free" figure means nothing.
-    avail = None if staging_dir() else free_space(models_dir)
-    if avail is not None:
+    # LoRAs gone from the bucket, files you put on the volume by hand, or all
+    # of them if Hugging Face is down: still usable, straight from the volume.
+    if store_dir():
+        linked = fastfetch.link_rest(store_dir(), models_dir, skip=result[2])
+        if linked:
+            log("%d more file(s) on the global volume are linked, not copied" % linked)
+    return result
+
+
+def phase_upload(models_dir, manifest):
+    """Send files the global volume does not have yet, a few at a time."""
+    store = store_dir()
+    path = os.path.join(store, MANIFEST_NAME)
+    stored = load_manifest(path)
+    new = []
+    for key, record in sorted(manifest.items()):
+        local = os.path.join(models_dir, key)
+        listed = Listed(record.get("size"), record.get("hash")) if record.get("hash") else None
+        if os.path.isfile(local) and not os.path.islink(local) \
+                and not on_store(store, key, record.get("url"), listed, stored):
+            new.append(key)
+    if not new:
+        return
+    log("sending %d new file(s) to the global volume; keep the pod running" % len(new))
+    # Recorded before the copy: one cut short then has the wrong size for its
+    # record, and the next boot sees that.
+    for key in new:
+        stored[key] = manifest[key]
+    save_manifest(path, stored, in_place=True)
+
+    def send(key):
         try:
-            total = shutil.disk_usage(models_dir).total
-            log("volume: %s free of %s" % (human(avail), human(total)))
-        except OSError:
-            log("volume: %s free" % human(avail))
-    log("-" * 60)
+            fastfetch.upload(os.path.join(models_dir, key), os.path.join(store, key))
+            return True
+        except OSError as exc:
+            log("WARNING: could not save %s to the global volume: %s" % (key, exc))
+            return False
+
+    with ThreadPoolExecutor(4) as pool:
+        sent = sum(pool.map(send, new))
+    log("global volume: %d of %d new file(s) saved" % (sent, len(new)))
+
+
+def main(argv=()):
+    phases = list(argv) or ["main", "loras"] + (["upload"] if store_dir() else [])
+    models_dir = env_str("MODELS_DIR", "/workspace/models")
+    manifest_path = os.path.join(models_dir, MANIFEST_NAME)
+    token = env_str("HF_TOKEN")
+
+    for sub in SUBDIRS:
+        os.makedirs(os.path.join(models_dir, sub), exist_ok=True)
+    manifest = load_manifest(manifest_path)
+
+    for phase in phases:
+        if phase == "upload":
+            if store_dir():
+                phase_upload(models_dir, manifest)
+            continue
+        before = json.dumps(manifest, sort_keys=True)
+        run = phase_main if phase == "main" else phase_loras
+        fetched, skipped, failures = run(models_dir, manifest, token)
+        if json.dumps(manifest, sort_keys=True) != before:
+            save_manifest(manifest_path, manifest)
+        log("%s: fetched %d, already here %d, failed %d"
+            % ("models" if phase == "main" else "LoRAs", fetched, skipped, len(failures)))
+        for key in failures:
+            log("  FAILED: %s" % key)
 
     # Never block ComfyUI from starting: a missing LoRA is a broken node,
     # not a broken pod.
@@ -918,4 +807,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

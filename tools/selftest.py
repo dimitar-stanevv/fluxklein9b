@@ -12,6 +12,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 
+import fastfetch  # noqa: E402
 import provision  # noqa: E402
 import sync_global  # noqa: E402
 
@@ -34,51 +35,102 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def no_rename(*args):
-    raise AssertionError("rename used on a global volume")
+class Ranged(Quiet):
+    """Serves byte ranges like Hugging Face's storage does. Counts requests."""
+
+    hits = []
+
+    def do_GET(self):
+        Ranged.hits.append(self.path)
+        path = self.translate_path(self.path)
+        if self.path.startswith("/moved/"):  # a signed link one redirect away
+            self.send_response(302)
+            self.send_header("Location", "/" + self.path[len("/moved/"):])
+            self.end_headers()
+            return
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return
+        data = read(path)
+        first, _, last = self.headers["Range"].partition("=")[2].partition("-")
+        part = data[int(first):int(last) + 1]
+        self.send_response(206)
+        self.send_header("Content-Range", "bytes %s-%s/%d" % (first, last, len(data)))
+        self.send_header("Content-Length", str(len(part)))
+        self.end_headers()
+        self.wfile.write(part)
+
+
+def serve(handler, folder):
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(handler, directory=folder))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, "http://127.0.0.1:%d/" % server.server_port
+
+
+def check_fastfetch(tmp):
+    fastfetch.CHUNK = 100000
+    web = os.path.join(tmp, "web")
+    payload = os.urandom(1234567)
+    write(os.path.join(web, "x.bin"), payload)
+    for handler, url in ((Ranged, "moved/x.bin"), (Quiet, "x.bin")):
+        server, base = serve(handler, web)
+        good = fastfetch.Job(os.path.join(tmp, handler.__name__, "x"), url=base + url)
+        gone = fastfetch.Job(os.path.join(tmp, handler.__name__, "y"), url=base + "nope")
+        wrong = fastfetch.Job(os.path.join(tmp, handler.__name__, "z"), url=base + url, size=5)
+        fastfetch.fetch_all([good, gone, wrong], log=lambda m: None)
+        assert good.error is None and read(good.dst) == payload
+        assert gone.error.code == 404 and wrong.error is not None
+        assert os.listdir(os.path.join(tmp, handler.__name__)) == ["x"], "left junk behind"
+        server.shutdown()
+    copy = fastfetch.Job(os.path.join(tmp, "copy"), src=os.path.join(web, "x.bin"))
+    fastfetch.fetch_all([copy], log=lambda m: None)
+    assert copy.error is None and read(copy.dst) == payload
 
 
 def check_provision(tmp):
-    """Downloads are staged, copied, recorded, then skipped. Broken copies heal."""
-    web, models, staging = (os.path.join(tmp, d) for d in ("web", "models", "staging"))
-    payload = os.urandom(300000)
-    write(os.path.join(web, "x.safetensors"), payload)
-    server = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), functools.partial(Quiet, directory=web))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = "http://127.0.0.1:%d/x.safetensors" % server.server_port
-
-    os.environ.update(MODELS_DIR=models, DOWNLOAD_BASE_MODELS="false", LORAS=url)
-    for name in ("HF_TOKEN", "EXTRA_MODELS", "FORCE_REDOWNLOAD", "SKIP_SIZE_CHECK"):
+    """First pod downloads and uploads; the next one copies, offline. Bad copies heal."""
+    web, store = os.path.join(tmp, "web"), os.path.join(tmp, "global")
+    model, lora = os.urandom(300000), os.urandom(250000)
+    write(os.path.join(web, "m.safetensors"), model)
+    write(os.path.join(web, "x.safetensors"), lora)
+    server, base = serve(Ranged, web)
+    os.environ.update(DOWNLOAD_BASE_MODELS="false", GLOBAL_MODELS=store,
+                      EXTRA_MODELS="vae|m.safetensors|" + base + "m.safetensors",
+                      LORAS=base + "x.safetensors")
+    for name in ("HF_TOKEN", "FORCE_REDOWNLOAD", "SKIP_SIZE_CHECK", "PRUNE_LORAS"):
         os.environ.pop(name, None)
-    dest = os.path.join(models, "loras", "x.safetensors")
-    manifest = os.path.join(models, provision.MANIFEST_NAME)
 
-    os.environ["STAGING_DIR"] = staging
-    real_replace, os.replace = os.replace, no_rename
-    try:
+    def boot(name):
+        del Ranged.hits[:]
+        os.environ["MODELS_DIR"] = models = os.path.join(tmp, name)
         provision.main()
-        assert read(dest) == payload
-        assert provision.load_manifest(manifest)["loras/x.safetensors"]["size"] == len(payload)
-        left = [n for _, _, names in os.walk(staging) for n in names]
-        assert not left, "staging not cleaned up: %s" % left
+        assert read(os.path.join(models, "vae/m.safetensors")) == model
+        assert read(os.path.join(models, "loras/x.safetensors")) == lora
+        return models
 
-        written = os.stat(manifest).st_mtime_ns, os.stat(dest).st_mtime_ns
-        provision.main()
-        assert written == (os.stat(manifest).st_mtime_ns, os.stat(dest).st_mtime_ns), \
-            "an unchanged boot wrote to the volume"
+    boot("pod1")
+    assert Ranged.hits
+    assert read(os.path.join(store, "vae/m.safetensors")) == model
+    assert read(os.path.join(store, "loras/x.safetensors")) == lora
+    stamp = os.stat(os.path.join(store, provision.MANIFEST_NAME)).st_mtime_ns
 
-        write(dest, payload[:1000])  # a copy cut short by a pod stop
-        provision.main()
-        assert read(dest) == payload, "a truncated copy was not replaced"
-    finally:
-        os.replace = real_replace
+    write(os.path.join(store, "loras/mine.safetensors"), b"by hand")
+    pod2 = boot("pod2")
+    assert not Ranged.hits, "downloaded something the volume already has"
+    assert os.path.islink(os.path.join(pod2, "loras/mine.safetensors"))
+    assert os.stat(os.path.join(store, provision.MANIFEST_NAME)).st_mtime_ns == stamp, \
+        "an unchanged boot wrote to the volume"
+    boot("pod2")  # the same pod, restarted
+    assert not Ranged.hits
 
-    # Without a staging folder (network volume) nothing changes.
-    os.environ["STAGING_DIR"] = ""
-    os.remove(dest)
-    provision.main()
-    assert read(dest) == payload and not os.path.exists(dest + ".part")
+    write(os.path.join(store, "vae/m.safetensors"), model[:1000])  # upload cut short
+    boot("pod3")
+    assert Ranged.hits and read(os.path.join(store, "vae/m.safetensors")) == model
+
+    os.environ["GLOBAL_MODELS"] = ""  # no volume at all
+    boot("pod4")
+    assert Ranged.hits
     server.shutdown()
 
 
@@ -117,7 +169,7 @@ def check_restore(tmp):
 
 
 if __name__ == "__main__":
-    for check in (check_provision, check_sync, check_restore):
+    for check in (check_fastfetch, check_provision, check_sync, check_restore):
         with tempfile.TemporaryDirectory() as folder:
             check(folder)
         print("selftest: %s ok" % check.__name__)
