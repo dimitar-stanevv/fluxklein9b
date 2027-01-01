@@ -134,6 +134,32 @@ def check_provision(tmp):
     server.shutdown()
 
 
+def check_workflows(tmp):
+    """A bucket's workflows/ folder fills the sidebar and never eats an edit."""
+    web, sidebar, bundled = (os.path.join(tmp, d) for d in ("web", "sidebar", "bundled"))
+    for name in ("new", "stock", "edited"):
+        write(os.path.join(web, "workflows", name + ".json"), b"mine")
+    write(os.path.join(bundled, "stock.json"), b"bundled")
+    write(os.path.join(sidebar, "stock.json"), b"bundled")
+    write(os.path.join(bundled, "edited.json"), b"bundled")
+    write(os.path.join(sidebar, "edited.json"), b"changed on the pod")
+    server, base = serve(Ranged, web)
+    os.environ.update(WORKFLOWS_DIR=sidebar, BUNDLED_WORKFLOWS=bundled)
+    listing = [{"path": "workflows/%s.json" % n, "size": 4} for n in ("new", "stock", "edited")]
+    listing += [{"path": "optimizer.json", "size": 4}, {"path": "workflows/../x.json", "size": 4}]
+    link = provision.HF_ENDPOINT + "/buckets/me/loras"
+    provision._listings[provision.parse_hf_folder(link)] = listing
+    real, provision.folder_link = provision.folder_link, lambda folder: base
+    provision.fetch_workflows(link, "")
+    provision.folder_link = real
+    assert read(os.path.join(sidebar, "new.json")) == b"mine"
+    assert read(os.path.join(sidebar, "stock.json")) == b"mine"
+    assert read(os.path.join(sidebar, "edited.json")) == b"changed on the pod"
+    assert sorted(os.listdir(sidebar)) == ["edited.json", "new.json", "stock.json"]
+    del os.environ["WORKFLOWS_DIR"]
+    server.shutdown()
+
+
 def check_sync(tmp):
     local, remote = os.path.join(tmp, "local"), os.path.join(tmp, "global")
     done = {}
@@ -169,7 +195,7 @@ def check_restore(tmp):
 
 
 if __name__ == "__main__":
-    for check in (check_fastfetch, check_provision, check_sync, check_restore):
+    for check in (check_fastfetch, check_provision, check_workflows, check_sync, check_restore):
         with tempfile.TemporaryDirectory() as folder:
             check(folder)
         print("selftest: %s ok" % check.__name__)

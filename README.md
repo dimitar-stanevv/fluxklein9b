@@ -44,6 +44,12 @@ volume yet, or that changed since. Upload a new LoRA, start a pod, done.
 - A private bucket needs an `HF_TOKEN` that can read it.
 - LoRAs deleted from the bucket stay on the volume unless `PRUNE_LORAS=true`.
 
+**Your workflows** can live in the same bucket: put the `.json` files in a folder
+called `workflows` and they show up in ComfyUI's sidebar on every pod. One with
+the same name as a bundled workflow replaces it. This image is public, so a
+private bucket is the place for anything with your own prompts in it. Edits you
+make on a pod are not sent back: export the workflow and upload it again.
+
 ## What's different from Flux 1
 
 Klein is not a drop-in swap for FLUX.1-dev, so if you're coming from a Flux 1
@@ -126,7 +132,22 @@ linked from the workflow's summary, under *Package settings → Change visibilit
 > runs the torch install under qemu emulation and takes roughly an hour.
 > `make build` is there for Linux hosts.
 
-### 2. Create the network volume
+### 2. Volume: you probably don't need one
+
+With nothing attached, every pod downloads the models from Hugging Face in
+parallel. That was the fastest option when measured on 2027-01-01 (RTX 4090,
+EU-RO-1, one run each, deploy to first image):
+
+| | time |
+|---|---|
+| no volume | 3 min 39 s |
+| global volume | 4 min 34 s |
+| network volume, before parallel loading | 18 min 46 s |
+
+It costs nothing to store and works in every data center. Images and edited
+workflows are gone when the pod is deleted, and a pod can't start while Hugging
+Face is down. Speed depends on the data center: EU-RO-1 and US-IL-1 reached over
+800 MB/s, EUR-IS-2 about 210 MB/s. Skip to step 3, or for a network volume:
 
 RunPod → Storage → Network Volume. **100 GB minimum** — the stack is ~35 GB,
 and you want room for LoRAs, outputs, and enough headroom to *re-download* a
@@ -144,7 +165,7 @@ no space to replace a corrupted one, which turns into a boot loop.
 | Compute type | NVIDIA GPU |
 | Container image | `ghcr.io/dimitar-stanevv/fluxklein9b:latest` |
 | Start command | *(leave empty — the image has a CMD)* |
-| Container disk | **20 GB** (5 is too small for the venv + torch) |
+| Container disk | **65 GB** (35 GB of models, your LoRAs, room to work; 20 GB is enough with a network volume) |
 | Persistent storage mount path | `/workspace` |
 | HTTP Ports | label `comfyui`, port `8188` |
 | Environment variables | see `.env.example` |
@@ -153,11 +174,11 @@ Put `HF_TOKEN` in as a **Secret** (the key icon), not a plain env var.
 
 ### 4. Deploy
 
-Deploy a pod with the network volume attached. First boot downloads ~35 GB;
-the log shows live speed and ETA. Open the pod's `8188` HTTP port → ComfyUI.
+Deploy a pod. The log shows ~35 GB arriving, which takes under a minute in a fast
+data center. Open the pod's `8188` HTTP port → ComfyUI.
 All three workflows are seeded into `/workspace/user/default/workflows`.
 
-Stop the pod when idle. Restarting skips every download.
+Delete the pod when you are done.
 
 ## Global volume instead of a network volume
 
@@ -204,13 +225,6 @@ The log should say `global volume: models and workflows are kept in
   plus small request fees. At a $0 balance they are deleted after 15 days.
 - On the very first pod, keep it running until the log says the new files were
   saved to the global volume.
-
-## No volume at all
-
-Attach nothing and every pod downloads the models from Hugging Face, also in
-parallel. Same container disk size as above. Nothing to pay for, but images and
-edited workflows die with the pod, and a pod can't start while Hugging Face is
-down.
 
 ## The workflows
 

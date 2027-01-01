@@ -128,7 +128,8 @@ else
         || log "WARNING: provisioning reported an error; starting ComfyUI anyway"
     log "models ready after $((SECONDS - BOOT_STARTED))s"
     {
-        python /opt/scripts/provision.py loras && log "LoRAs ready"
+        WORKFLOWS_DIR="$WORKSPACE/user/default/workflows" \
+            python /opt/scripts/provision.py loras && log "LoRAs ready"
         if [ -n "$GLOBAL_DIR" ]; then python /opt/scripts/provision.py upload; fi
     } &
 fi

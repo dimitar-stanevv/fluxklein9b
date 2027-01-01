@@ -18,7 +18,7 @@ pod and sent to the volume afterwards.
 
 Usage: provision.py [main|loras|upload]
   main    the Klein stack and EXTRA_MODELS: what ComfyUI needs to start
-  loras   LORAS, while ComfyUI is already starting
+  loras   workflows and LORAS, while ComfyUI is already starting
   upload  send new files to the global volume
 Without an argument: all three.
 """
@@ -64,6 +64,9 @@ MODEL_EXTS = (
 # What a folder in LORAS downloads. Everything else in there (README, sample
 # images, optimizer.pt from a training run) is not a LoRA and is left alone.
 LORA_EXTS = (".safetensors", ".sft")
+
+# *.json in this folder of a LORAS bucket goes to ComfyUI's workflow sidebar.
+WORKFLOWS_FOLDER = "workflows/"
 
 HF_ENDPOINT = "https://huggingface.co"
 
@@ -419,7 +422,17 @@ def remote_size(url, token):
     return size
 
 
+_listings = {}
+
+
 def list_folder(folder, token):
+    """list_folder_now(), asked once per run: LoRAs and workflows share it."""
+    if folder not in _listings:
+        _listings[folder] = list_folder_now(folder, token)
+    return _listings[folder]
+
+
+def list_folder_now(folder, token):
     """Every file under an HFFolder as the API's dicts, or None on failure."""
     url = "%s/api/%s/%s/tree" % (HF_ENDPOINT, folder.kind, quote(folder.repo))
     if folder.rev:
@@ -468,6 +481,67 @@ def folder_name(folder):
     return prefix + folder.repo + ("/" + folder.path if folder.path else "")
 
 
+def folder_link(folder):
+    base = "%s/%s%s/resolve/" % (
+        HF_ENDPOINT, "buckets/" if folder.kind == "buckets" else "",
+        quote(folder.repo))
+    if folder.rev:
+        base += quote(folder.rev, safe="") + "/"
+    return base
+
+
+def safe_name(name):
+    return not any(seg in ("", ".", "..") for seg in name.split("/"))
+
+
+def find_workflows(raw, token):
+    """LORAS -> [(name, url, size)] for every *.json in a workflows/ folder."""
+    out = []
+    for entry in split_entries(raw):
+        folder = parse_hf_folder(entry)
+        if not folder:
+            continue
+        prefix = (folder.path + "/" if folder.path else "") + WORKFLOWS_FOLDER
+        for item in list_folder(folder, token) or []:
+            path = item.get("path") or ""
+            name = path[len(prefix):]
+            if path.startswith(prefix) and name.lower().endswith(".json") and safe_name(name):
+                out.append((name, folder_link(folder) + quote(path), item.get("size")))
+    return out
+
+
+def untouched(path, bundled):
+    """True if path is missing or still the copy that came with the image."""
+    if not os.path.exists(path):
+        return True
+    try:
+        with open(path, "rb") as a, open(bundled, "rb") as b:
+            return a.read() == b.read()
+    except OSError:
+        return False
+
+
+def fetch_workflows(raw, token):
+    """Your own workflows, without overwriting one you edited on this pod or volume."""
+    sidebar = env_str("WORKFLOWS_DIR")
+    if not sidebar:
+        return
+    bundled = env_str("BUNDLED_WORKFLOWS", "/opt/workflows")
+    jobs = []
+    for name, url, size in find_workflows(raw, token):
+        dst = os.path.join(sidebar, name)
+        if untouched(dst, os.path.join(bundled, name)):
+            jobs.append(fastfetch.Job(dst, url=url, size=size, token=token))
+        else:
+            log("workflow %s was edited here, leaving it alone" % name)
+    if jobs:
+        fastfetch.fetch_all(jobs, log=log)
+        for job in jobs:
+            if job.error:
+                log("WARNING: workflow %s: %s" % (os.path.basename(job.dst), job.error))
+        log("%d workflow(s) from your bucket" % sum(1 for j in jobs if not j.error))
+
+
 def expand_folder(folder, token):
     """HFFolder -> [(filename relative to the folder, url, Listed)].
 
@@ -479,11 +553,7 @@ def expand_folder(folder, token):
         log("       Keeping whatever is already on the volume.")
         return []
 
-    base = "%s/%s%s/resolve/" % (
-        HF_ENDPOINT, "buckets/" if folder.kind == "buckets" else "",
-        quote(folder.repo))
-    if folder.rev:
-        base += quote(folder.rev, safe="") + "/"
+    base = folder_link(folder)
     # The bucket API matches on a string prefix: asking for "style" also
     # returns "styles-old/...". Only keep what is really inside the folder.
     prefix = folder.path + "/" if folder.path else ""
@@ -494,7 +564,7 @@ def expand_folder(folder, token):
         if not path.startswith(prefix) or not path.lower().endswith(LORA_EXTS):
             continue
         name = path[len(prefix):]
-        if any(seg in ("", ".", "..") for seg in name.split("/")):
+        if not safe_name(name):
             log("skipping suspicious path in %s: %r" % (folder_name(folder), path))
             continue
         lfs = item.get("lfs") or {}
@@ -719,6 +789,7 @@ def phase_main(models_dir, manifest, token):
 
 
 def phase_loras(models_dir, manifest, token):
+    fetch_workflows(env_str("LORAS"), token)
     loras, complete = resolve_loras(env_str("LORAS"), token)
     result = fetch_queue(loras, models_dir, manifest, token)
 
