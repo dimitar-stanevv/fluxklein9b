@@ -124,8 +124,10 @@ if is_true "${SKIP_PROVISION:-false}"; then
 fastfetch.link_rest(os.environ["GLOBAL_MODELS"], os.environ["MODELS_DIR"])' || true
     fi
 else
-    python /opt/scripts/provision.py main \
-        || log "WARNING: provisioning reported an error; starting ComfyUI anyway"
+    if ! python /opt/scripts/provision.py main; then
+        log "WARNING: some models are missing, see above; starting ComfyUI anyway"
+        /opt/scripts/notify.sh failed "Flux Klein" "Some models could not be downloaded." || true
+    fi
     log "models ready after $((SECONDS - BOOT_STARTED))s"
     {
         WORKFLOWS_DIR="$WORKSPACE/user/default/workflows" \
@@ -156,6 +158,7 @@ if [ -n "$GLOBAL_DIR" ]; then
 fi
 
 # --- 9. go ------------------------------------------------------------------
+/opt/scripts/notify.sh ready "Flux Klein" "$COMFY_PORT" &
 cd "$COMFY_DIR"
 log "boot steps took $((SECONDS - BOOT_STARTED))s"
 log "starting ComfyUI on 0.0.0.0:$COMFY_PORT"

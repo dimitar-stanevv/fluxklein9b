@@ -10,6 +10,7 @@ Dockerfile                        image for the RunPod template
 .github/workflows/build.yml       CI build + publish to GHCR
 scripts/entrypoint.sh             wires ComfyUI to the volume, then launches
 scripts/provision.py              idempotent downloader (models + LoRAs)
+scripts/notify.sh                 push notifications (ntfy)
 scripts/fastfetch.py              parallel copies and downloads
 scripts/sync_global.py            copies workflows to a global volume
 workflows/flux2_klein_t2i.json        text to image, with a LoRA stack
@@ -225,6 +226,14 @@ The log should say `global volume: models and workflows are kept in
   plus small request fees. At a $0 balance they are deleted after 15 days.
 - On the very first pod, keep it running until the log says the new files were
   saved to the global volume.
+
+## Notifications
+
+Set `NTFY_TOPIC` and every pod sends a push notification through
+[ntfy](https://ntfy.sh) when ComfyUI is ready, with a link that opens it. You
+also hear about it when the models can't be downloaded or ComfyUI doesn't start.
+Install the ntfy app and subscribe to the same topic. Pick a name that is hard to
+guess: whoever knows it can read the notifications, including the pod link.
 
 ## The workflows
 

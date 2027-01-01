@@ -30,7 +30,7 @@ workflows: ## Regenerate the two workflow graphs (validates links before writing
 
 check: ## Lint the shell scripts and validate the Python + workflow JSON
 	@command -v shellcheck >/dev/null && shellcheck -S warning scripts/*.sh || echo "shellcheck not installed, skipping"
-	@bash -n scripts/entrypoint.sh && echo "shell: syntax ok"
+	@bash -n scripts/entrypoint.sh && bash -n scripts/notify.sh && echo "shell: syntax ok"
 	@python3 -m py_compile scripts/provision.py scripts/fastfetch.py scripts/sync_global.py tools/gen_workflows.py && echo "python: compiles"
 	@python3 -c "import json,glob; [json.load(open(p)) for p in glob.glob('workflows/*.json')]; print('workflows: valid JSON')"
 	@python3 tools/selftest.py >/tmp/fluxklein9b-selftest.log 2>&1 && echo "selftest: ok" || { cat /tmp/fluxklein9b-selftest.log; exit 1; }

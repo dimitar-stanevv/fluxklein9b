@@ -856,6 +856,7 @@ def main(argv=()):
     for sub in SUBDIRS:
         os.makedirs(os.path.join(models_dir, sub), exist_ok=True)
     manifest = load_manifest(manifest_path)
+    missing = []
 
     for phase in phases:
         if phase == "upload":
@@ -871,10 +872,12 @@ def main(argv=()):
             % ("models" if phase == "main" else "LoRAs", fetched, skipped, len(failures)))
         for key in failures:
             log("  FAILED: %s" % key)
+        if phase == "main":
+            missing = failures
 
-    # Never block ComfyUI from starting: a missing LoRA is a broken node,
-    # not a broken pod.
-    return 0
+    # ComfyUI starts either way: a missing file is a broken node, not a broken
+    # pod. The exit code only tells entrypoint.sh to say so.
+    return 1 if missing else 0
 
 
 if __name__ == "__main__":
