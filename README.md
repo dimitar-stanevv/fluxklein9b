@@ -10,9 +10,11 @@ Dockerfile                        image for the RunPod template
 .github/workflows/build.yml       CI build + publish to GHCR
 scripts/entrypoint.sh             wires ComfyUI to the volume, then launches
 scripts/provision.py              idempotent downloader (models + LoRAs)
+scripts/sync_global.py            copies images + workflows to a global volume
 workflows/flux2_klein_t2i.json        text to image, with a LoRA stack
 workflows/flux2_klein_inpaint.json    LanPaint inpainting
 workflows/flux2_klein_multi_edit.json  multi-reference instruction editing
+tools/selftest.py                 offline checks (make check)
 tools/gen_workflows.py            regenerates + validates all three graphs
 .env.example                      every env var, documented
 Makefile                          make check / build / run / workflows
@@ -112,8 +114,10 @@ explanatory line instead of five pointless retries.
 
 ### 1. Build the image
 
-Push to `main` (or run the **build image** workflow by hand) and GitHub Actions
-publishes `ghcr.io/dimitar-stanevv/fluxklein9b:latest`. Nothing to run locally.
+Push to `main` and GitHub Actions publishes
+`ghcr.io/dimitar-stanevv/fluxklein9b:latest`. Nothing to run locally. To try a
+branch, run the **build image** workflow on it by hand: the image is tagged with
+the branch name (`feat/x` becomes `feat-x`) and `:latest` stays as it is.
 
 **Make the package public once**, or RunPod can't pull it — the package page is
 linked from the workflow's summary, under *Package settings → Change visibility*.
@@ -154,6 +158,48 @@ the log shows live speed and ETA. Open the pod's `8188` HTTP port → ComfyUI.
 All three workflows are seeded into `/workspace/user/default/workflows`.
 
 Stop the pod when idle. Restarting skips every download.
+
+## Global volume instead of a network volume
+
+A network volume ties you to one data center, so if it has no free GPU you
+can't start. A Runpod
+[global volume](https://docs.runpod.io/storage/globalvolume/overview) can be
+mounted in any of them. It is object storage though, not a real file system
+(no atomic rename, no locks, no permissions), so the template uses it only for
+files that are written once:
+
+| On the global volume (`/workspace-global/fluxklein9b/`) | On the pod's own disk (`/workspace`) |
+|---|---|
+| `models/`: the Klein stack and your LoRAs | download staging |
+| `output/<date>_<pod id>/`: copies of your images | ComfyUI's own output and input folders |
+| `workflows/`: copies of your workflows | nodes installed through ComfyUI-Manager |
+
+Workflows saved by earlier pods are put back on every boot. Images and
+workflows are copied over about 10 seconds after they are written.
+
+**Setup.** Same template settings as above, except:
+
+1. **Storage → New volume → Global volume.** There is no size or data center.
+2. Container disk **50 GB**, volume disk **0**. The largest model (18 GB) passes
+   through this disk on the first boot.
+3. When deploying, attach the global volume and set its mount path to
+   **`/workspace-global`**. Runpod suggests `/workspace`, which would put
+   everything on object storage.
+
+The log should say `global volume: models, images and workflows are kept in
+/workspace-global/fluxklein9b`.
+
+**Good to know**
+
+- Wait for the `[sync] saved ...` line of your last image before you delete a pod.
+- Input images and nodes installed through ComfyUI-Manager are gone with the
+  pod. Add nodes you always need to the Dockerfile.
+- A workflow you delete comes back on the next pod. Delete it in `workflows/`
+  on the global volume too.
+- The first 100 GB across all your global volumes is free, then $0.09/GB/month,
+  plus small request fees. At a $0 balance they are deleted after 15 days.
+- Models are read from the global volume once per pod. Runpod publishes no speed
+  for that, so time it before you rely on it.
 
 ## The workflows
 

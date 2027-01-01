@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import namedtuple
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
@@ -135,6 +136,16 @@ def rate(num_bytes, seconds):
     if not seconds or not num_bytes:
         return "unknown"
     return "%s/s" % human(num_bytes / seconds)
+
+
+def staging_dir():
+    """Local folder to download into first, or "" to download in place.
+
+    Set by entrypoint.sh when the models live on a global volume. That is
+    object storage: no atomic rename and no appending, which is exactly what
+    a resumable .part download needs. So download locally, then copy once.
+    """
+    return env_str("STAGING_DIR")
 
 
 def free_space(path):
@@ -341,12 +352,15 @@ def load_manifest(path):
 
 def save_manifest(path, manifest):
     """Write after every file — a killed pod should not lose the record."""
-    tmp = path + ".tmp"
+    # No atomic rename on a global volume, so write in place there. A manifest
+    # cut short is unreadable, and load_manifest() then starts a fresh one.
+    tmp = path if staging_dir() else path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=2, sort_keys=True)
             fh.write("\n")
-        os.replace(tmp, path)
+        if tmp != path:
+            os.replace(tmp, path)
     except OSError as exc:
         log("WARNING: could not write manifest: %s" % exc)
 
@@ -500,8 +514,12 @@ def parse_curl_stats(text):
 
 
 def download(url, dest, token):
-    """curl to <dest>.part, then rename. Never leave a truncated real file."""
-    part = dest + ".part"
+    """curl to <dest>.part, then rename. Never leave a truncated real file.
+
+    With a staging folder the .part lives there and is copied to dest instead.
+    """
+    part = part_path(dest)
+    os.makedirs(os.path.dirname(part), exist_ok=True)
     auth, stdin_data = curl_common(token if is_huggingface(url) else "")
     stats = {}
 
@@ -539,13 +557,55 @@ def download(url, dest, token):
         log("ERROR: curl reported success but wrote nothing for %s" % url)
         return None
 
-    os.replace(part, dest)
+    if staging_dir():
+        if not copy_to_volume(part, dest):
+            return None
+    else:
+        os.replace(part, dest)
     return {
         "size": os.path.getsize(dest),
         # Bytes moved *this run* — smaller than size when a .part was resumed.
         "bytes": stats.get("bytes"),
         "seconds": stats.get("seconds"),
     }
+
+
+def part_path(dest):
+    """Where the unfinished download of dest goes."""
+    staging = staging_dir()
+    if not staging:
+        return dest + ".part"
+    models_dir = env_str("MODELS_DIR", "/workspace/models")
+    return os.path.join(staging, os.path.relpath(dest, models_dir) + ".part")
+
+
+def copy_to_volume(part, dest):
+    """Copy a finished download to the global volume and drop the local one.
+
+    Contents only: shutil.move/copy2 would chmod, which a global volume
+    refuses. If the copy fails, the local file stays so the next boot does not
+    download it again.
+    """
+    size = os.path.getsize(part)
+    started = time.time()
+    try:
+        with open(part, "rb") as fsrc, open(dest, "wb") as fdst:
+            shutil.copyfileobj(fsrc, fdst, 64 * 1024 * 1024)
+        written = os.path.getsize(dest)
+    except OSError as exc:
+        log("ERROR: could not copy to the global volume: %s" % exc)
+        remove_quietly(dest)
+        return False
+    if written != size:
+        log("ERROR: global volume has %s of %s after the copy"
+            % (human(written), human(size)))
+        remove_quietly(dest)
+        return False
+    secs = time.time() - started
+    log("         copied to the global volume in %s (%s)"
+        % (human_time(secs), rate(size, secs)))
+    remove_quietly(part)
+    return True
 
 
 def remove_quietly(path):
@@ -565,8 +625,11 @@ def explain_failure(rc, http_code, url, part):
         log("ERROR: out of disk space while writing this file.")
         if remove_quietly(part):
             log("       removed the partial download to free the space back.")
-        log("       Grow the network volume, or delete something under "
-            "$MODELS_DIR, then restart.")
+        if staging_dir():
+            log("       Deploy with a bigger container disk (50 GB is plenty).")
+        else:
+            log("       Grow the network volume, or delete something under "
+                "$MODELS_DIR, then restart.")
         return
 
     if http_code in (401, 403):
@@ -661,6 +724,23 @@ def ensure_room(path, url, token, remote):
     if remote is None:
         return True  # unknown size; let curl try
 
+    staging = staging_dir()
+    if staging:
+        # The global volume grows by itself; the pod's own disk can run out.
+        # A .part from an interrupted boot counts as space already paid for.
+        part = part_path(path)
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        avail = free_space(staging)
+        need = max(remote - have, 0) + FREE_SPACE_MARGIN
+        if avail is None or avail >= need:
+            return True
+        log("ERROR: not enough space on the pod's own disk. Need %s, have %s."
+            % (human(need), human(avail)))
+        log("       Files pass through %s on the way to the global volume."
+            % staging)
+        log("       Deploy with a bigger container disk (50 GB is plenty).")
+        return False
+
     avail = free_space(os.path.dirname(path))
     if avail is None:
         return True
@@ -716,6 +796,9 @@ def main():
     want_base = env_bool("DOWNLOAD_BASE_MODELS", True)
 
     log("models dir: %s" % models_dir)
+    if staging_dir():
+        os.makedirs(staging_dir(), exist_ok=True)
+        log("staging:    %s (models are on a global volume)" % staging_dir())
     for sub in SUBDIRS:
         os.makedirs(os.path.join(models_dir, sub), exist_ok=True)
 
@@ -757,12 +840,14 @@ def main():
         path = os.path.join(models_dir, subdir, filename)
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
+        before = manifest.get(key)
         action, remote = plan_file(key, path, url, manifest, token, force,
                                    skip_size_check, listed)
         if action == "skip":
             skipped += 1
             log("skip     %s" % key)
-            save_manifest(manifest_path, manifest)
+            if manifest.get(key) != before:
+                save_manifest(manifest_path, manifest)
             continue
 
         log("download %s" % key)
@@ -817,7 +902,8 @@ def main():
                rate(total_bytes, total_seconds)))
     for key in failures:
         log("  FAILED: %s" % key)
-    avail = free_space(models_dir)
+    # A global volume has no fixed size, so its "free" figure means nothing.
+    avail = None if staging_dir() else free_space(models_dir)
     if avail is not None:
         try:
             total = shutil.disk_usage(models_dir).total

@@ -12,6 +12,8 @@ on:
     paths-ignore:
       - "docs/**"
       - "**.md"
+  # Run by hand on any other branch to get a test image: it is tagged with the
+  # branch name and leaves :latest, which the live template uses, alone.
   workflow_dispatch:
 
 jobs:
@@ -23,6 +25,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check scripts
+        run: make check
 
       # torch + cu128 + ComfyUI's deps land around 10 GB and the hosted runner
       # ships with ~14 GB free. Reclaiming the preinstalled toolchains avoids a
@@ -46,7 +51,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ github.ref_name == github.event.repository.default_branch }}
+            type=ref,event=branch,enable=${{ github.ref_name != github.event.repository.default_branch }}
             type=sha,format=short
 
       - uses: docker/build-push-action@v6
@@ -61,6 +67,6 @@ jobs:
 
       - name: Where it landed
         run: |
-          echo "::notice::ghcr.io/${{ github.repository }}:latest"
+          echo "::notice::$(echo '${{ steps.meta.outputs.tags }}' | tr '\n' ' ')"
           echo "Make the package PUBLIC once, or RunPod cannot pull it:"
           echo "https://github.com/${{ github.repository }}/pkgs/container/${{ github.event.repository.name }}"

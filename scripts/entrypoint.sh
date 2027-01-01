@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Point ComfyUI at the network volume, provision models, launch.
+# Point ComfyUI at the network or global volume, provision models, launch.
 set -euo pipefail
+BOOT_STARTED=$SECONDS
 
 WORKSPACE="${WORKSPACE:-/workspace}"
 MODELS_DIR="${MODELS_DIR:-$WORKSPACE/models}"
@@ -16,8 +17,38 @@ is_true() {
     esac
 }
 
+is_mounted() {
+    awk -v p="$1" '$2 == p { found = 1 } END { exit !found }' /proc/mounts 2>/dev/null
+}
+
+# --- 0. global volume? ------------------------------------------------------
+# A Runpod global volume works in every data center, but it is object storage:
+# no atomic rename, no file locks, no chmod. So only files written once live
+# there (models, copies of finished images and workflows). ComfyUI itself keeps
+# working in $WORKSPACE on the pod's own disk.
+#
+# GLOBAL_DIR=auto (default)  use /workspace-global/fluxklein9b if mounted
+# GLOBAL_DIR=/some/path      use that folder
+# GLOBAL_DIR=off             ignore a mounted global volume
+GLOBAL_MOUNT="${GLOBAL_MOUNT:-/workspace-global}"
+GLOBAL_DIR="${GLOBAL_DIR:-auto}"
+case "$GLOBAL_DIR" in
+    auto) if is_mounted "$GLOBAL_MOUNT"; then GLOBAL_DIR="$GLOBAL_MOUNT/fluxklein9b"; else GLOBAL_DIR=""; fi ;;
+    off)  GLOBAL_DIR="" ;;
+esac
+
+if [ -n "$GLOBAL_DIR" ]; then
+    # Wins over MODELS_DIR on purpose: the image always sets that one.
+    MODELS_DIR="$GLOBAL_DIR/models"
+    export STAGING_DIR="$WORKSPACE/.staging"
+    log "global volume: models, images and workflows are kept in $GLOBAL_DIR"
+else
+    export STAGING_DIR=""
+fi
+export MODELS_DIR
+
 # --- 1. is the volume actually attached? -----------------------------------
-if ! awk -v p="$WORKSPACE" '$2 == p { found = 1 } END { exit !found }' /proc/mounts; then
+if [ -z "$GLOBAL_DIR" ] && ! is_mounted "$WORKSPACE"; then
     log "WARNING: $WORKSPACE is not a mountpoint."
     log "WARNING: everything downloaded now lives in the container and dies with it."
     log "WARNING: attach your network volume with mount path $WORKSPACE, or you will"
@@ -62,6 +93,15 @@ runpod:
 YAML
 log "wrote $COMFY_DIR/extra_model_paths.yaml (base_path=$MODELS_DIR)"
 
+# --- 3b. bring back workflows saved by earlier pods -------------------------
+# Before seeding, so your edited copy of a bundled workflow wins.
+if [ -n "$GLOBAL_DIR" ]; then
+    mkdir -p "$GLOBAL_DIR/workflows" "$GLOBAL_DIR/output"
+    python /opt/scripts/sync_global.py restore \
+        "$GLOBAL_DIR/workflows" "$WORKSPACE/user/default/workflows" \
+        || log "WARNING: could not restore workflows from the global volume"
+fi
+
 # --- 4. seed the bundled workflows, never clobbering edits ------------------
 shopt -s nullglob
 for wf in /opt/workflows/*.json; do
@@ -99,8 +139,25 @@ for req in "$WORKSPACE"/custom_nodes/*/requirements.txt; do
 done
 shopt -u nullglob
 
-# --- 8. go ------------------------------------------------------------------
+# --- 8. copy finished images and workflows to the global volume -------------
+# Every new pod starts numbering at ComfyUI_00001_.png, so each one gets its own
+# folder: a shared one would overwrite the images of earlier pods. The name is
+# kept next to the images, so it survives exactly as long as the numbering does.
+if [ -n "$GLOBAL_DIR" ]; then
+    name_file="$WORKSPACE/output/.global-folder"
+    if [ ! -s "$name_file" ]; then
+        echo "$(date -u +%Y-%m-%d_%H%M%S)_${RUNPOD_POD_ID:-local}" > "$name_file"
+    fi
+    OUTPUT_COPY="$GLOBAL_DIR/output/$(cat "$name_file")"
+    log "images are copied to $OUTPUT_COPY a few seconds after they finish"
+    python /opt/scripts/sync_global.py watch \
+        "$WORKSPACE/output" "$OUTPUT_COPY" \
+        "$WORKSPACE/user/default/workflows" "$GLOBAL_DIR/workflows" &
+fi
+
+# --- 9. go ------------------------------------------------------------------
 cd "$COMFY_DIR"
+log "boot steps took $((SECONDS - BOOT_STARTED))s"
 log "starting ComfyUI on 0.0.0.0:$COMFY_PORT"
 # shellcheck disable=SC2086
 exec python main.py \
